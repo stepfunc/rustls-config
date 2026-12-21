@@ -30,3 +30,17 @@ openssl x509 -req -days 10950 -in ./server.csr -CA ./ca.crt -extfile v3.ext -CAk
 openssl req -new -newkey rsa:4096 -keyout ./client.key -out ./client.csr -subj "/CN=myclient" -nodes -days 10950
 openssl x509 -req -days 10950 -in ./client.csr -CA ./ca.crt -extfile v3.ext -CAkey ./ca.key -set_serial 1 -out ./client.crt -sha256
 ```
+
+## Use openssl to generate authority signed certs w/o the SAN extension whose subjects repeat an attribute
+
+The certificates in `authority/subject_repeats_attribute` have two `OU` attributes before the common name.
+
+```shell
+openssl req -x509 -newkey ed25519 -keyout ./ca.key -out ./ca.crt -subj "/CN=TestRootCA" -nodes -days 10950
+
+openssl req -new -newkey ed25519 -keyout ./server.key -out ./server.csr -subj "/OU=first/OU=second/CN=myserver" -nodes
+openssl x509 -req -days 10950 -in ./server.csr -CA ./ca.crt -extfile v3.ext -CAkey ./ca.key -set_serial 1 -out ./server.crt
+
+openssl req -new -newkey ed25519 -keyout ./client.key -out ./client.csr -subj "/OU=first/OU=second/CN=myclient" -nodes
+openssl x509 -req -days 10950 -in ./client.csr -CA ./ca.crt -extfile v3.ext -CAkey ./ca.key -set_serial 1 -out ./client.crt
+```

@@ -13,6 +13,12 @@ fn ca_subject_only_dir() -> PathBuf {
     certs_dir().join("authority").join("subject_cn_only")
 }
 
+fn ca_repeated_attribute_dir() -> PathBuf {
+    certs_dir()
+        .join("authority")
+        .join("subject_repeats_attribute")
+}
+
 fn get_self_signed_server_config() -> ServerConfig {
     sfio_rustls_config::server::self_signed(
         ProtocolVersions::v13_only(),
@@ -155,6 +161,58 @@ async fn can_verify_server_name_in_common_name_when_san_is_absent() {
     )
     .await
     .assert_success();
+}
+
+#[tokio::test]
+async fn can_verify_server_name_in_common_name_when_the_subject_repeats_an_attribute() {
+    perform_ca_handshake(
+        "myserver",
+        ProtocolVersions::v13_only(),
+        ca_repeated_attribute_dir(),
+        ClientNameVerification::None,
+        ServerNameVerification::SanOrCommonName,
+    )
+    .await
+    .assert_success();
+}
+
+#[tokio::test]
+async fn can_verify_client_name_in_common_name_when_the_subject_repeats_an_attribute() {
+    perform_ca_handshake(
+        "whatever",
+        ProtocolVersions::v13_only(),
+        ca_repeated_attribute_dir(),
+        ClientNameVerification::SanOrCommonName("myclient".try_into().unwrap()),
+        ServerNameVerification::DisableNameVerification,
+    )
+    .await
+    .assert_success();
+}
+
+#[tokio::test]
+async fn rejects_server_whose_common_name_differs() {
+    perform_ca_handshake(
+        "myclient",
+        ProtocolVersions::v13_only(),
+        ca_subject_only_dir(),
+        ClientNameVerification::None,
+        ServerNameVerification::SanOrCommonName,
+    )
+    .await
+    .assert_failure();
+}
+
+#[tokio::test]
+async fn rejects_client_whose_common_name_differs() {
+    perform_ca_handshake(
+        "whatever",
+        ProtocolVersions::v12_only(),
+        ca_subject_only_dir(),
+        ClientNameVerification::SanOrCommonName("myserver".try_into().unwrap()),
+        ServerNameVerification::DisableNameVerification,
+    )
+    .await
+    .assert_failure();
 }
 
 #[tokio::test]
