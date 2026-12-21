@@ -1,3 +1,5 @@
+use std::ops::RangeInclusive;
+
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified};
 use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -12,8 +14,8 @@ use rustls::{
 pub(crate) struct SelfSignedVerifier {
     /// expected certificate
     expected_peer_cert: CertificateDer<'static>,
-    /// pre-parsed validity
-    validity: rx509::x509::Validity,
+    /// when the expected certificate is valid, read once
+    validity: RangeInclusive<UnixTime>,
     /// subjects
     subjects: Vec<DistinguishedName>,
     /// the signature algorithms of the crate's crypto provider
@@ -23,13 +25,10 @@ pub(crate) struct SelfSignedVerifier {
 impl SelfSignedVerifier {
     /// Create a verifier specifying the expected peer certificate.
     ///
-    /// This method performs a light parsing of the certificate using [rx509](https://crates.io/crates/rx509)
-    /// to extract the Validity (not before, not after) time interval for the certificate so that
-    /// can be later used during validation. An error is returned if the certificate cannot be parsed.
+    /// This reads the certificate's validity (not before, not after), which each handshake checks
+    /// the time against. An error is returned if it can't be read.
     pub(crate) fn create(expected: CertificateDer<'static>) -> Result<Self, crate::Error> {
-        let parsed = rx509::x509::Certificate::parse(expected.as_ref())?;
-
-        let validity = parsed.tbs_certificate.value.validity;
+        let validity = crate::cert::validity(&expected).map_err(crate::Error::certificate)?;
 
         let mut root_cert_store = RootCertStore::empty();
 
@@ -63,9 +62,7 @@ impl SelfSignedVerifier {
             return Err(Error::InvalidCertificate(CertificateError::UnknownIssuer));
         }
 
-        let now = rx509::der::UtcTime::from_seconds_since_epoch(now.as_secs());
-
-        if !self.validity.is_valid(now) {
+        if !self.validity.contains(&now) {
             return Err(Error::InvalidCertificate(CertificateError::Expired));
         }
 
@@ -146,5 +143,40 @@ impl rustls::client::danger::ServerCertVerifier for SelfSignedVerifier {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// Valid from 2023-12-18 22:29:16, a UTCTime, to 2053-12-10 22:29:16, a GeneralizedTime
+    const CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----
+MIIBPzCB8qADAgECAhBAetxBvojwNUZ5lI8OYql/MAUGAytlcDAPMQ0wCwYDVQQD
+EwRiaWxsMCAXDTIzMTIxODIyMjkxNloYDzIwNTMxMjEwMjIyOTE2WjAPMQ0wCwYD
+VQQDEwRiaWxsMCowBQYDK2VwAyEA02wy7lYEN2cRhAd3iugdLmP3RgBxj8vNngg6
+1SBwKbOjYjBgMA4GA1UdDwEB/wQEAwIHgDAdBgNVHSUEFjAUBggrBgEFBQcDAQYI
+KwYBBQUHAwIwHQYDVR0OBBYEFPL6Dm393HVDf8A2hRuHMtRkbRnTMBAGA1UdEQQJ
+MAeCBW90aGVyMAUGAytlcANBAMiPo+FfVcm1hG1b629bmWyARVHtvA3sh5DMmZxa
+9IG2M+3NRK09oQQU5afJlRp1NLemucSoHqvGa2r6hEgA2gQ=
+-----END CERTIFICATE-----";
+
+    /// Verify the expected certificate itself at `seconds` after the Unix epoch
+    fn verify_at(seconds: u64) -> Result<(), Error> {
+        let certificate = CertificateDer::from(::pem::parse(CERTIFICATE).unwrap().into_contents());
+        let verifier = SelfSignedVerifier::create(certificate.clone()).unwrap();
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(seconds));
+        verifier.verify_peer(&certificate, &[], now)
+    }
+
+    #[test]
+    fn the_expected_certificate_is_accepted_from_its_first_valid_second_to_its_last() {
+        let expired = Err(Error::InvalidCertificate(CertificateError::Expired));
+        assert_eq!(verify_at(1_702_938_555), expired);
+        assert_eq!(verify_at(1_702_938_556), Ok(()));
+        assert_eq!(verify_at(2_649_018_556), Ok(()));
+        assert_eq!(verify_at(2_649_018_557), expired);
     }
 }

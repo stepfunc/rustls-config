@@ -97,9 +97,10 @@ impl ServerCertVerifier for ModifiedNameVerifier {
                 match self.mode {
                     ServerNameVerification::SanExtOnly => {}
                     ServerNameVerification::SanOrCommonName => {
-                        // we have to reparse w/ rx509 to get the common name
-                        crate::common_name::verify_name_from_subject(end_entity, server_name)?;
-                        return Ok(ServerCertVerified::assertion());
+                        // rustls doesn't look at the common name
+                        if crate::cert::common_name_matches(end_entity, server_name)? {
+                            return Ok(ServerCertVerified::assertion());
+                        }
                     }
                     ServerNameVerification::DisableNameVerification => {
                         return Ok(ServerCertVerified::assertion())

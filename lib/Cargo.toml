@@ -10,9 +10,9 @@ authors = ["Step Function I/O LLC <info@stepfunc.io>"]
 rust-version = "1.85"
 
 [dependencies]
+der = { version = "0.8", default-features = false }
 pem = { version = "^3.0" }
 pkcs8 = { version = "0.11", features = ["encryption", "pkcs5", "pem", "std"] }
-rx509 = "^0.2"
 rustls = { version = "0.23.24", default-features = false, features = ["std", "logging", "tls12"] }
 rustls-pki-types =  { version = "1.11.0" }
 rustls-webpki = { version = "0.103.1", default-features = false, features = ["std"] }

@@ -8,6 +8,14 @@ pub struct Error {
 
 impl std::error::Error for Error {}
 
+impl Error {
+    pub(crate) fn certificate(err: der::Error) -> Self {
+        Self {
+            details: Details::Certificate(err),
+        }
+    }
+}
+
 impl From<std::io::Error> for Error {
     fn from(err: std::io::Error) -> Self {
         Self {
@@ -20,14 +28,6 @@ impl From<crate::pem::Error> for Error {
     fn from(err: crate::pem::Error) -> Self {
         Self {
             details: Details::Pem(err),
-        }
-    }
-}
-
-impl From<rx509::der::ASNError> for Error {
-    fn from(err: rx509::der::ASNError) -> Self {
-        Self {
-            details: Details::X509(err),
         }
     }
 }
@@ -54,8 +54,8 @@ enum Details {
     Io(std::io::Error),
     /// Bad PEM file
     Pem(crate::pem::Error),
-    /// RX509 error decoding certificate
-    X509(rx509::der::ASNError),
+    /// A certificate that this crate couldn't read
+    Certificate(der::Error),
     /// Error returned by Rustls
     Tls(rustls::Error),
     /// Error building a certificate verifier
@@ -67,7 +67,7 @@ impl std::fmt::Display for Error {
         match &self.details {
             Details::Io(err) => write!(f, "I/O error: {err}"),
             Details::Pem(err) => write!(f, "PEM error: {err}"),
-            Details::X509(err) => write!(f, "RX509 error: {err}"),
+            Details::Certificate(err) => write!(f, "unable to read the certificate: {err}"),
             Details::Tls(err) => write!(f, "Rustls error: {err}"),
             Details::BuilderError(err) => write!(f, "Error building certificate verifier: {err}"),
         }

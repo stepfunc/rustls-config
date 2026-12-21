@@ -88,8 +88,7 @@ impl ClientNameVerifier {
         match end_entity_cert.verify_is_valid_for_subject_name(name) {
             Ok(()) => Ok(ClientCertVerified::assertion()),
             Err(webpki::Error::CertNotValidForName(_)) => {
-                if use_common_name {
-                    crate::common_name::verify_name_from_subject(cert, name)?;
+                if use_common_name && crate::cert::common_name_matches(cert, name)? {
                     Ok(ClientCertVerified::assertion())
                 } else {
                     Err(rustls::Error::InvalidCertificate(
