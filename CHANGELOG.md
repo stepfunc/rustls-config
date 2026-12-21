@@ -1,7 +1,7 @@
 # 0.4.3
 * :bell: Configurations use the crypto provider that the crate's feature selects (`crypto-ring` or `crypto-aws-lc`) for everything. Before, the cipher suites and key exchange groups came from the process-default provider if the application had installed one.
 * :bug: A configuration whose `ProtocolVersions` allows no version is an error. It panicked before.
-* :wrench: Build with rustls 0.23.49, which deprecates the builders that use the process-default provider.
+* :wrench: Build with rustls 0.23.49, which deprecates the builders that use the process-default provider. The minimum is now rustls 0.23.24, the oldest version the crate has built with since 0.4.0.
 
 # 0.4.2
 * :shield: Update `pkcs8` to 0.11, so `block-buffer` 0.10, which scanners flag for [GHSA-qwgh-2vcv-g2f7](https://github.com/advisories/GHSA-qwgh-2vcv-g2f7), is replaced by 0.12.1. Earlier versions aren't affected: the advisory's inline cursor doesn't exist in 0.10, and the crate uses it only to decrypt a password-protected private key file.

@@ -1,4 +1,5 @@
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified};
+use rustls::crypto::WebPkiSupportedAlgorithms;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::danger::ClientCertVerified;
 use rustls::{
@@ -15,6 +16,8 @@ pub(crate) struct SelfSignedVerifier {
     validity: rx509::x509::Validity,
     /// subjects
     subjects: Vec<DistinguishedName>,
+    /// the signature algorithms of the crate's crypto provider
+    algorithms: WebPkiSupportedAlgorithms,
 }
 
 impl SelfSignedVerifier {
@@ -36,6 +39,7 @@ impl SelfSignedVerifier {
             expected_peer_cert: expected,
             validity,
             subjects: root_cert_store.subjects(),
+            algorithms: crate::crypto_provider().signature_verification_algorithms,
         })
     }
 
@@ -92,12 +96,7 @@ impl rustls::server::danger::ClientCertVerifier for SelfSignedVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &crate::crypto_provider().signature_verification_algorithms,
-        )
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
     }
 
     fn verify_tls13_signature(
@@ -106,18 +105,11 @@ impl rustls::server::danger::ClientCertVerifier for SelfSignedVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &crate::crypto_provider().signature_verification_algorithms,
-        )
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        crate::crypto_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        self.algorithms.supported_schemes()
     }
 }
 
@@ -140,12 +132,7 @@ impl rustls::client::danger::ServerCertVerifier for SelfSignedVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &crate::crypto_provider().signature_verification_algorithms,
-        )
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
     }
 
     fn verify_tls13_signature(
@@ -154,17 +141,10 @@ impl rustls::client::danger::ServerCertVerifier for SelfSignedVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &crate::crypto_provider().signature_verification_algorithms,
-        )
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        crate::crypto_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        self.algorithms.supported_schemes()
     }
 }

@@ -19,4 +19,6 @@ crypto-ring = ["sfio-rustls-config/crypto-ring", "tokio-rustls/ring"]
 name = "test_verifiers"
 path = "src/test_verifiers.rs"
 
-
+[[test]]
+name = "test_process_default"
+path = "src/test_process_default.rs"

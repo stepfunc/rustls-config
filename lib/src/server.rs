@@ -44,14 +44,15 @@ pub fn authority(
     let local_cert_chain = crate::pem::read_certificates(local_cert_chain_path)?;
     let private_key = crate::pem::read_private_key(private_key_path, private_key_password)?;
 
+    let provider = crate::crypto_provider();
+
     // create the base verifier
     let verifier = {
         let mut roots = rustls::RootCertStore::empty();
         for cert in peer_certs.into_iter() {
             roots.add(cert)?;
         }
-        WebPkiClientVerifier::builder_with_provider(roots.into(), crate::crypto_provider())
-            .build()?
+        WebPkiClientVerifier::builder_with_provider(roots.into(), provider.clone()).build()?
     };
 
     let verifier = ClientNameVerifier {
@@ -59,7 +60,7 @@ pub fn authority(
         verification: name_verification,
     };
 
-    let config = rustls::ServerConfig::builder_with_provider(crate::crypto_provider())
+    let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(versions.versions())?
         .with_client_cert_verifier(Arc::new(verifier))
         .with_single_cert(local_cert_chain, private_key)?;

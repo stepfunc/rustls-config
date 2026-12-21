@@ -1,40 +1,16 @@
+mod common;
+
+use common::{ca_san_dir, certs_dir, connect, handshake, self_signed_dir, HandshakeResult};
 use sfio_rustls_config::{ClientNameVerification, ProtocolVersions, ServerNameVerification};
 use std::convert::TryInto;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::net::TcpStream;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-fn certs_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("certs")
-}
-
-fn self_signed_dir() -> PathBuf {
-    certs_dir().join("self-signed")
-}
-
-fn ca_san_dir() -> PathBuf {
-    certs_dir().join("authority").join("san")
-}
-
 fn ca_subject_only_dir() -> PathBuf {
     certs_dir().join("authority").join("subject_cn_only")
-}
-
-async fn connect() -> (TcpStream, TcpStream) {
-    fn local_host(port: u16) -> SocketAddr {
-        SocketAddrV4::new(Ipv4Addr::LOCALHOST, port).into()
-    }
-
-    let listener = tokio::net::TcpListener::bind(local_host(0)).await.unwrap();
-    let assigned_port = listener.local_addr().unwrap().port();
-    let client = TcpStream::connect(local_host(assigned_port)).await.unwrap();
-    let (server, _) = listener.accept().await.unwrap();
-
-    (client, server)
 }
 
 fn get_self_signed_server_config() -> ServerConfig {
@@ -194,24 +170,6 @@ async fn rejects_wrong_client_name() {
     .assert_failure();
 }
 
-#[must_use]
-struct HandshakeResult {
-    client: std::io::Result<tokio_rustls::client::TlsStream<TcpStream>>,
-    server: std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>,
-}
-
-impl HandshakeResult {
-    fn assert_success(self) {
-        self.server.expect("server handshake failed");
-        self.client.expect("client handshake failed");
-    }
-
-    fn assert_failure(self) {
-        self.server.expect_err("server handshake did NOT fail");
-        self.client.expect_err("client handshake did NOT fail");
-    }
-}
-
 async fn perform_ca_handshake(
     name: &'static str,
     versions: ProtocolVersions,
@@ -239,17 +197,5 @@ async fn perform_ca_handshake(
     )
     .unwrap();
 
-    let (client, server) = connect().await;
-
-    let connector = TlsConnector::from(Arc::new(client_config));
-    let acceptor = TlsAcceptor::from(Arc::new(server_config));
-
-    let server_task = tokio::spawn(acceptor.accept(server));
-
-    let name: ServerName = name.try_into().unwrap();
-
-    let client = connector.connect(name, client).await;
-    let server = server_task.await.unwrap();
-
-    HandshakeResult { client, server }
+    handshake(name, client_config, server_config).await
 }
