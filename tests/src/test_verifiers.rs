@@ -105,6 +105,30 @@ async fn self_signed_verifier_rejects_wrong_cert() {
     server_task.await.unwrap().unwrap_err();
 }
 
+#[test]
+fn a_configuration_that_allows_no_protocol_version_is_an_error() {
+    let none = ProtocolVersions::new();
+    let dir = self_signed_dir();
+    let (peer, local, key) = (
+        dir.join("bill.crt"),
+        dir.join("jim.crt"),
+        dir.join("jim.key"),
+    );
+    sfio_rustls_config::client::self_signed(none, &peer, &local, &key, None).unwrap_err();
+    sfio_rustls_config::server::self_signed(none, &peer, &local, &key, None).unwrap_err();
+
+    let dir = ca_san_dir();
+    let (ca, client, key) = (
+        dir.join("ca.crt"),
+        dir.join("client.crt"),
+        dir.join("client.key"),
+    );
+    let name = ServerNameVerification::SanOrCommonName;
+    sfio_rustls_config::client::authority(none, name, &ca, &client, &key, None).unwrap_err();
+    let name = ClientNameVerification::None;
+    sfio_rustls_config::server::authority(none, name, &ca, &client, &key, None).unwrap_err();
+}
+
 #[tokio::test]
 async fn can_disable_server_name_verification_entirely() {
     perform_ca_handshake(

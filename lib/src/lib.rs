@@ -6,11 +6,19 @@ compile_error!("Features 'crypto-ring' and 'crypto-aws-lc' are mutually exclusiv
 #[cfg(not(any(feature = "crypto-ring", feature = "crypto-aws-lc")))]
 compile_error!("'crypto-ring' OR 'crypto-aws-lc-rs' must be enabled");
 
+/// The crypto provider that the crate's feature selects
 #[cfg(feature = "crypto-ring")]
-pub(crate) use rustls::crypto::ring::default_provider as default_crypto_provider;
+pub(crate) fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    // rustls deprecates this provider for its lack of post-quantum key exchange
+    #[allow(deprecated)]
+    std::sync::Arc::new(rustls::crypto::ring::default_provider())
+}
 
+/// The crypto provider that the crate's feature selects
 #[cfg(feature = "crypto-aws-lc")]
-pub(crate) use rustls::crypto::aws_lc_rs::default_provider as default_crypto_provider;
+pub(crate) fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
 
 /// Client configurations
 pub mod client;

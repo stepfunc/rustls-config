@@ -23,7 +23,8 @@ pub fn self_signed(
     let private_key = crate::pem::read_private_key(private_key_path, private_key_password)?;
     let verifier = crate::self_signed::SelfSignedVerifier::create(peer_cert)?;
 
-    let config = rustls::ServerConfig::builder_with_protocol_versions(versions.versions())
+    let config = rustls::ServerConfig::builder_with_provider(crate::crypto_provider())
+        .with_protocol_versions(versions.versions())?
         .with_client_cert_verifier(Arc::new(verifier))
         .with_single_cert(vec![local_cert], private_key)?;
 
@@ -49,7 +50,8 @@ pub fn authority(
         for cert in peer_certs.into_iter() {
             roots.add(cert)?;
         }
-        WebPkiClientVerifier::builder(roots.into()).build()?
+        WebPkiClientVerifier::builder_with_provider(roots.into(), crate::crypto_provider())
+            .build()?
     };
 
     let verifier = ClientNameVerifier {
@@ -57,7 +59,8 @@ pub fn authority(
         verification: name_verification,
     };
 
-    let config = rustls::ServerConfig::builder_with_protocol_versions(versions.versions())
+    let config = rustls::ServerConfig::builder_with_provider(crate::crypto_provider())
+        .with_protocol_versions(versions.versions())?
         .with_client_cert_verifier(Arc::new(verifier))
         .with_single_cert(local_cert_chain, private_key)?;
 
