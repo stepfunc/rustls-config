@@ -8,7 +8,7 @@ use std::ops::RangeInclusive;
 use der::asn1::{AnyRef, ContextSpecific, GeneralizedTime, UtcTime};
 use der::{Decode, Reader, SliceReader, Tag, TagNumber, Tagged};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::Error;
+use rustls::{DistinguishedName, Error};
 
 /// The content of the OID 2.5.4.3
 const COMMON_NAME: [u8; 3] = [0x55, 0x04, 0x03];
@@ -20,6 +20,11 @@ pub(crate) fn validity(cert: &[u8]) -> der::Result<RangeInclusive<UnixTime>> {
     fields(cert)?
         .validity
         .sequence(|validity| Ok(time(validity)?..=time(validity)?))
+}
+
+/// The name of the authority that issued the certificate `cert`
+pub(crate) fn issuer(cert: &[u8]) -> der::Result<DistinguishedName> {
+    Ok(DistinguishedName::in_sequence(fields(cert)?.issuer.value()))
 }
 
 /// Whether the common name of `cert` stands in for a subject alternative name and is `name`
@@ -58,6 +63,7 @@ fn common_name_is(cert: &[u8], name: &str) -> der::Result<bool> {
 
 /// The fields of a certificate that this crate reads, not yet decoded
 struct Fields<'a> {
+    issuer: AnyRef<'a>,
     validity: AnyRef<'a>,
     subject: AnyRef<'a>,
     /// The list inside the `[3]` field, if the certificate has one
@@ -77,7 +83,7 @@ fn tbs_fields<'a>(tbs: &mut SliceReader<'a>) -> der::Result<Fields<'a>> {
     ContextSpecific::<AnyRef<'_>>::decode_explicit(tbs, TagNumber(0))?; // version
     tbs.tlv_bytes()?; // serialNumber
     tbs.tlv_bytes()?; // signature
-    tbs.tlv_bytes()?; // issuer
+    let issuer = AnyRef::decode(tbs)?;
     let validity = AnyRef::decode(tbs)?;
     let subject = AnyRef::decode(tbs)?;
     tbs.tlv_bytes()?; // subjectPublicKeyInfo
@@ -85,6 +91,7 @@ fn tbs_fields<'a>(tbs: &mut SliceReader<'a>) -> der::Result<Fields<'a>> {
     // rustls refuses a certificate with anything else after the key
     let extensions = ContextSpecific::decode_explicit(tbs, TagNumber(3))?.map(|field| field.value);
     Ok(Fields {
+        issuer,
         validity,
         subject,
         extensions,
