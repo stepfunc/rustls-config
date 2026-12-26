@@ -2,6 +2,7 @@
 * :bell: Configurations use the crypto provider that the crate's feature selects (`crypto-ring` or `crypto-aws-lc`) for everything. Before, the cipher suites and key exchange groups came from the process-default provider if the application had installed one.
 * :bug: The common name fallback (`SanOrCommonName`) reads only the subject's common name and whether the certificate has a subject alternative name extension. It no longer fails for a certificate whose subject repeats an attribute such as `OU`, or over other fields that the fallback doesn't use. A common name in a TeletexString now matches, and a certificate with no common name, or more than one, fails as not valid for the name where it was a general error.
 * :bug: A configuration whose `ProtocolVersions` allows no version is an error. It panicked before.
+* :bug: A server in `self_signed` mode names the issuer of the client certificate that it expects as the acceptable certificate authority. It named the certificate's subject, so a client that chooses its certificate by issuer, as Java does, found none if an authority had issued it. Nothing changes for a self-signed certificate.
 * :wrench: Build with rustls 0.23.49, which deprecates the builders that use the process-default provider. The minimum is now rustls 0.23.24, the oldest version the crate has built with since 0.4.0.
 * :wrench: `rx509` is no longer a dependency, so `Error` no longer implements `From<rx509::der::ASNError>`.
 
