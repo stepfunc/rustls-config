@@ -1,3 +1,9 @@
+use aes::{Aes128, Aes192, Aes256};
+use cbc::cipher::block_padding::Pkcs7;
+use cbc::cipher::{BlockDecryptMut, KeyIvInit};
+use cbc::Decryptor;
+use des::TdesEde3;
+use md5::{Digest, Md5};
 use rustls_pki_types::PrivateKeyDer;
 
 pub(crate) fn read_certificates(
@@ -50,6 +56,21 @@ impl std::fmt::Display for Error {
                 f.write_str("PEM file contains more than one certificate")
             }
             ErrorDetails::NoCertificate => f.write_str("PEM file does not contain a certificate"),
+            ErrorDetails::MissingDekInfo => {
+                f.write_str("encrypted PKCS#1 PEM is missing a DEK-Info header")
+            }
+            ErrorDetails::InvalidDekInfo => {
+                f.write_str("invalid DEK-Info header in encrypted PKCS#1 PEM")
+            }
+            ErrorDetails::UnsupportedCipher(cipher) => {
+                write!(f, "unsupported encrypted PKCS#1 PEM cipher '{cipher}'")
+            }
+            ErrorDetails::InvalidIvLength => {
+                f.write_str("invalid initialization vector length in encrypted PEM")
+            }
+            ErrorDetails::PemDecryptionError => {
+                f.write_str("failed to decrypt encrypted PKCS#1 private key")
+            }
         }
     }
 }
@@ -71,6 +92,16 @@ enum ErrorDetails {
     MoreThanOneCertificate,
     /// PEM file does not contain at least one certificate
     NoCertificate,
+    /// Encrypted PKCS #1 PEM section without a `DEK-Info` header
+    MissingDekInfo,
+    /// Malformed `DEK-Info` header or hexadecimal initialization vector
+    InvalidDekInfo,
+    /// Cipher algorithm named by `DEK-Info` that this crate does not support
+    UnsupportedCipher(String),
+    /// Initialization vector length does not match the cipher or is too short for a salt
+    InvalidIvLength,
+    /// Bad password or corrupted ciphertext of an encrypted PKCS #1 key
+    PemDecryptionError,
 }
 
 /// Read at least 1 certificate from a PEM file
@@ -167,33 +198,103 @@ impl PrivateKey {
     /// with 'ENCRYPTED PRIVATE KEY' with a PKCS #8 encrypted private key.
     ///
     /// This method ensures that only 1 private key file is present in a possibly multi-section PEM file
+    /// Try to decrypt a private key from a PEM file with an encryption password.
+    ///
+    /// Supports PKCS #8 sections (`ENCRYPTED PRIVATE KEY`) and traditional encrypted PKCS #1
+    /// sections (`RSA PRIVATE KEY` with `DEK-Info` headers).
+    ///
+    /// This method ensures that only 1 private key section is present in a possibly multi-section PEM file
     fn decrypt_from_pem<B: AsRef<[u8]>, S: AsRef<[u8]>>(
         bytes: B,
         password: S,
     ) -> Result<Self, Error> {
         let sections = pem::parse_many(bytes)?;
 
-        let mut encrypted: Option<Vec<u8>> = None;
+        let mut found: Option<&pem::Pem> = None;
 
-        for section in sections {
-            if section.tag() == Self::ENCRYPTED_PRIVATE_KEY {
-                if encrypted.is_some() {
+        for section in &sections {
+            let is_pkcs8 = section.tag() == Self::ENCRYPTED_PRIVATE_KEY;
+            let is_encrypted_pkcs1 = section.tag() == Self::RSA_PRIVATE_KEY
+                && (section.headers().get("DEK-Info").is_some()
+                    || section.headers().get("Proc-Type").is_some());
+
+            if is_pkcs8 || is_encrypted_pkcs1 {
+                if found.is_some() {
                     return Err(ErrorDetails::MoreThanOnePrivateKey.into());
                 }
-                encrypted = Some(section.contents().to_vec())
+                found = Some(section);
             }
         }
 
-        let encrypted = match encrypted.take() {
+        let section = match found {
             None => return Err(ErrorDetails::NoPrivateKey.into()),
             Some(x) => x,
         };
 
-        let parsed = pkcs8::EncryptedPrivateKeyInfoRef::try_from(encrypted.as_slice())?;
-        let document = parsed.decrypt(password.as_ref())?;
-        let key = PrivateKeyDer::Pkcs8(document.to_bytes().to_vec().into());
-        Ok(Self(key))
+        if section.tag() == Self::ENCRYPTED_PRIVATE_KEY {
+            let parsed = pkcs8::EncryptedPrivateKeyInfoRef::try_from(section.contents())?;
+            let document = parsed.decrypt(password.as_ref())?;
+            let key = PrivateKeyDer::Pkcs8(document.to_bytes().to_vec().into());
+            return Ok(Self(key));
+        }
+
+        let der = decrypt_encrypted_pkcs1(section, password.as_ref())?;
+        Ok(Self(PrivateKeyDer::Pkcs1(der.into())))
     }
+}
+
+/// Decrypt a traditional encrypted PKCS #1 PEM section into PKCS #1 DER bytes.
+fn decrypt_encrypted_pkcs1(section: &pem::Pem, password: &[u8]) -> Result<Vec<u8>, Error> {
+    let dek_info = section
+        .headers()
+        .get("DEK-Info")
+        .ok_or(ErrorDetails::MissingDekInfo)?;
+    let (algorithm, iv_hex) = dek_info
+        .split_once(',')
+        .ok_or(ErrorDetails::InvalidDekInfo)?;
+    let iv = hex::decode(iv_hex.trim()).map_err(|_| ErrorDetails::InvalidDekInfo)?;
+
+    match algorithm.trim() {
+        "AES-128-CBC" => decrypt_cbc::<Decryptor<Aes128>>(section.contents(), password, &iv, 16),
+        "AES-192-CBC" => decrypt_cbc::<Decryptor<Aes192>>(section.contents(), password, &iv, 24),
+        "AES-256-CBC" => decrypt_cbc::<Decryptor<Aes256>>(section.contents(), password, &iv, 32),
+        "DES-EDE3-CBC" => decrypt_cbc::<Decryptor<TdesEde3>>(section.contents(), password, &iv, 24),
+        other => Err(ErrorDetails::UnsupportedCipher(other.to_owned()).into()),
+    }
+}
+
+/// Decrypt CBC ciphertext with a key derived from the password and OpenSSL's EVP_BytesToKey scheme.
+fn decrypt_cbc<C>(data: &[u8], password: &[u8], iv: &[u8], key_len: usize) -> Result<Vec<u8>, Error>
+where
+    C: KeyIvInit + BlockDecryptMut,
+{
+    let key = derive_pem_key(password, iv, key_len)?;
+    let decryptor = C::new_from_slices(&key, iv).map_err(|_| ErrorDetails::InvalidIvLength)?;
+    let mut buf = data.to_vec();
+    let decrypted = decryptor
+        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+        .map_err(|_| ErrorDetails::PemDecryptionError)?;
+    Ok(decrypted.to_vec())
+}
+
+/// Derive a key from a password using MD5 and OpenSSL's EVP_BytesToKey with one iteration.
+///
+/// Traditional encrypted PEM sections derive the salt from the first 8 bytes of `DEK-Info`'s IV.
+fn derive_pem_key(password: &[u8], iv: &[u8], key_len: usize) -> Result<Vec<u8>, Error> {
+    let salt = iv.get(..8).ok_or(ErrorDetails::InvalidIvLength)?;
+    let mut out = Vec::with_capacity(key_len);
+    let mut previous: Vec<u8> = Vec::new();
+
+    while out.len() < key_len {
+        let mut hasher = Md5::new();
+        hasher.update(&previous);
+        hasher.update(password);
+        hasher.update(salt);
+        previous = hasher.finalize().to_vec();
+        out.extend_from_slice(&previous);
+    }
+    out.truncate(key_len);
+    Ok(out)
 }
 
 impl From<pem::PemError> for Error {
@@ -347,6 +448,188 @@ VXh8HuSqV9S2vRuB76VWBR7b6wh2uYSbMKKoYpPb5uhwROTbX81XUy64
 
         let decrypted = pem::parse(PBKDF2_DECRYPTED_KEY).unwrap();
         assert_eq!(key.into_inner().secret_der(), decrypted.contents());
+    }
+
+    const PLAIN_PKCS1: &str = r#"-----BEGIN RSA PRIVATE KEY-----
+MIIEpAIBAAKCAQEA215/oTR4EX5Jg76wk4sA58jaTrl3kiIlTWTbaR141LutoE2s
+gfkjshBNy/KwO9UJixJf4mGvm/i3VQw1WFOUOjPwZ+7I002JGu+zKWk4IFmyTDs4
+JCdUwWPCAR50G5Jv6wq5RHYm5YwOldCDasqyNbrajWmtBybz7xVlV+23xXAkDKET
+YBRLWijupbCx2vjo90IhX+JYr6IT/umjacXsVbrY5s2ujE4Wo5gqM5rdXGAZ1fsz
+GSsd4SCbWK2I/l8HL8rf4d5S/eWmPgmTsCGBE3uyXsRsGlxFM4aq8uwbWJTWX8hs
+NJxLalxdi5wS6g4AJXJ2F/zncdGPn4XfdFNjcQIDAQABAoIBAAI5CVCkJ4eRHIKB
+1Fc8s9ooxF4M7GT+gWVWAmgJuTcYMebqkiYxDgnQ5krM3mf+RcWMamr3fRbYfSea
+PGUkNhWKoaLdcJVEEHr4Fw0DF+NNL+XpIs9S3h9YAWOmspG5N0fCJMhcxH41qg9G
+bbp36J3DhcqWiM/yLLdoTAcgzzy/4u8Nmg3qZVg1RVnFMnHCXUSgiXd2sNPp5k5C
+MGJHIxQAplanQVxpCrAQKCLdP8Z/V4DJBjN3RfT1FH/qAgJSjiRAYn3WOI8xXu0E
+wdoiPX7E0+rBqTzC9EFQKtcNScv6nxW52cXNe9zLPTZqr7h2o+rGXDzP/Zw/f9iv
+P8iOEWUCgYEA7576LykbJJAF+ouyWmLmEGSW6VpinwnWZ0j3R2TkSS9HWfdetYv8
+zryMmaI2qDmZT7LedRTfEvIwbZJV1XFN8MANIFRnDeo3aumO0RF5p4SalOxYMm7I
+uavb02q5FVbqD+7Rx/d1prjWLk65QdgNaO7qTAl/yNooDXbrt/ke7EUCgYEA6l0k
+h4ZXHog96ojG7xxWKBi4yXPes1ABGqfEKnGgQ38ZqJrkCy7RgRlrH5ELid3siIWm
+FAibvWtE72v4LT4yPVcih5/6vxYsNyHRDnQxwTeXIhTCxfZurWWcTmFsAnL8boYm
+grEO7ppnzaUu+MfD6OLnCLhRFH9iQVaWX1VHqz0CgYEAmhUiT30hRQuPrKJz14dM
+5TGpkPhb/mR3CAd1auVHnn/WY9WbgyY3NEEuMASNHPOc0BD211bKcwZlea/lndC0
+C6GTTzy2383CQO9atLmF/uBX/ndT52oxjKMkQfiYd05iSEiLgQhxEPo+T5yzp9Fk
+HhuzcZ2SG/ecVbwoqy54YfkCgYEAj8k1cDBror/TvODNrEWmVlNUi8QbDcg35TKo
+l6G+wappA5iD8Jh40MvXfTZv7dXKGLhmfEQLyNrXIE0NpjRSfm/HL45nOHVSC0Ek
+EcoX/IMupio2lV3r6VY935jFu3rwhJ6pYeVfU+RHa1O8zcVB3M/ZDvCGTh0ZGx0U
+hMi9f8ECgYBmOd+54R39jVQqhzyMQIkeb+gjNpjSYnZ03h3DuB6mARs6taasKSjh
+JZv3p1jwi9THu4okdlCb8mZt+12s7f6ppnPN8or5YvQQro5P5wpvJNfTzFxtyo4J
+QZ7XLCeJowZDbn2xyuhFJEv+MAEYHDxpctzA4Uv4O1JQoIJNARMmsQ==
+-----END RSA PRIVATE KEY-----"#;
+
+    const AES128_KEY: &str = r#"-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-128-CBC,379D537A261E48ADCAB3D6ADEB73B70B
+
+pYJ4bFng9s2PNhcRiYq5SSfXpasjPflK3IMHbGSV8tTASRVRzGZxLrSLK5d8MtB3
+/+wCrQTcJHR3XlckbErQ1rQKNDiI1O0tgl0GLvMpnpPHq7iBsrApGs2Cv0cADZfI
+K/tsM7hLd7PxMxDR5vnXv2UZDtx0pPsLPjz7WHNydoXmQO7heqtXOpQyoz8kHOAG
+Gce4DyLeiqNwASQsRGdqmF1aRQaKAH6gzyLQbsITqUA7tB2693qpb67BE8sQyW8n
+MkgD0zHTRyYQMoUuP6viM4cDTs54VbouOKDZXyE//1qzCIj8Um+hiIIfqT/Qm064
+x75Tk1oOML1n90cRukk/wzdw2GoRvChw8/kXCzVGKQMcrm2se8gDRtwex1rueRP2
+8cSFdGrwICA0f5uW+iL6jam7wRGXxmg08K/4GtpdHIwKMqlDvnUdsB7dceBt36bL
+mvhPAAsbpf1NWmNq+y14Zrmpo1IXp+R1eLToPSDY8avgIC0QCIojHCngYsNCul/J
+Yzs6CRtXsst1o3SIWmzUMRyjoJfPgsmaRtuspEfeOq6JwVNxjnPq99mf6SwvpyRe
+lhcjrfxLieOw0YhBdK2PODW4nrWLhqQ5bOotZmIJzHLZImuw8VLsFRmOpjGAvXiN
+BzBfpZS5oWjcJT2g0vS4sE4zqtCu7/7y6wnEYK3mASxK+yAh1lpaEINtbpBr4qdj
+44FitKnd1r2/2s2MTPu/aAqtByJ6uXaqQU/tBFgsaaEfDuUEn4x5jjxfgoCV5/UQ
+Qs2G6xMb2Tgnko4NlsZYHv7T8KpgF8+3hblQ982TUhi3bQHGEyRmqlf/kmIHQHx3
+frZCXfq0Eye/eA/hRch6BT0Xq2z06Bd4igHtYa1PAsfJwuuYZD0z3+khJeU+6DaZ
+AtgvaWRnCWpmTWNC0yheOEjD/ssUNBJGi4fjkRjdI7rgQYPsQFnyL/e/h5I6DSh1
+3hLL1b1EPbp0D8SLPVJ8r1a5vygTNxi04UOWPgisMKHe0n8yiiemQY7JDnsWVXID
+TJFfh6uFnKX6yIgWNFrY1C063fC+YGiC2N4SX8EyQDqfEh03WeNE+pBaqs5ErHN/
+LyNrc1W4ydMFczOnW46JWlRYiR2bBujEwfzKSso3VDqY9SOAelFshvNa1/GbVzvy
+m93QDyzmk53KWQZwDEnKrea46cpCeQCbv/+H0xbu5Od7sLBCKukxcJsX7b9I9bkw
+EQbq39oohZAMd+g/HXCELzrSJXQubPWsq9WWKRQQxZjFhDtl2zPP71BvoFYM8IdM
+RInapWT9Xd64/N2oqjIEB0Q9hj9MDE2WCnhBPqqRzC36rJQIlAOLE+CybiVvi6eF
+7cdDwm3KqmP3JqYqMfZAHf/eaQfqogqnvMZkfdn2Bcrp+Vc09LwtPxk4ePm83UOR
+JFMe9NeM26OPI818m9UiXnGEKlGqIrDCUOueTWuvv+7w15Zp/uF3oQsCZrEocS7P
+LxMZizDA4s+wll2hM5LMNNwNol/PT0j+HAg7Yy1BNC4QyG1bc1YYw+YRnuOdV0p/
+Af3N1lU4nKJ7migzFzuF2WnFRqkmxgVMoJFjf8MzgObzmoBbRYkT8WqX7TnbLxGL
+-----END RSA PRIVATE KEY-----"#;
+
+    const AES192_KEY: &str = r#"-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-192-CBC,2F0B5B12514A35E4987D81B5C6331A45
+
+Vl4jwooEjFRd9wiw04HgUBiVGIKYURLhn75AnUnFqXxUcNE70bSNBnq6pd3p3ehF
+FPCHoDYoQzyc/FNmFuqDY1TqqxuTgU97LY9sadXPDpFU4fP4/toEtYmlePLWapQv
+Zk5NoUsQvxVCKKVIJ6RMvv8CGC9RSqAlnTy4FmsSweLKDuyAa1CBEz3ZPqu2vThj
+Zxb7zazQ8ePTn2mAR6ktZfyW45YlkVodQLCkqRUbkWSUy00MqRWxF8XHGtTK14fL
+V9FdGxHD/2OA/88tjITLSfatmrTNRckgpU/hL6O4gyMDZ6+kTruxS1zwveIdrfP5
+UqdEzLyUBhZr7UpeJTfcMyh3ZkEvH4JXp0DF5ENbsLO5QIYWQ6URb4QBsCw90MRV
+5vg+OdWTw3Om/n68hXOBzAmOhoGWIdOMp1Pc5gdRkHE8ht8tEA0tQkKXKKinJglT
+wjp/Jcoe5B8PR29CgR+beBEqvQG/M9P2qFngZXYVBWx8NEZPaxG9L+OrqGLYvRsl
+3x/g0exve9xphIueWFlDiFOsXUbyLW9qcFayCANADOanVA0uI7C5ukawVlzM8aZn
+ja6P6XjRKF1dsAZgMm79wYyXIVLvOF/tArhyoMLjLrY7VhPAGVHK7977HPSi/FSo
+pYM/GWIUcRnzlP4NuPT/1FPv9tACAqHyIrZ+RLb+sRCkyvTZBCKN67Shlw3jIDL/
+DVgbH6KeXLMHZhTb+IIc7CSWvp99ZI2NbQEl7ytSP4hf3OzDq0CIsiJCE6g1qP7Z
+/ceXNivPSmRtFTNg8pm/ox9tuVa0G86dCGLKXQZEzyE2CCoJ45eQMEhIxXLPyAHF
+JOd7lc290/3PYEN3NxaO/Nv0N9WsBw0+FvXwaLZA4V4CR7KHhtUQ0UH0d4jYSnld
+kG3JXe2L9x8zLWvYX00TvKXKwuGjKZZCFR2aLnnQv0gbsy/MZWWoV90UvZtSrcqM
+yuGh1tR3U7u7prhQpuGVkT/B3QUUOACjNWhdc6OCGf3B1e2eaQc9J4YPX19ecTIF
+xGEXCMjvvIvArwNT7qEcwVjybNkct5gwkvKTciNLEjQskzQzMwk2YvLe4jDd1zIu
+95y02OXPbI93WJkEYLOUD+wyYi8v1f04qN1TsijhuvsZsmGpn54NAh5mVvQrxhr2
+nvoLXEteGc+JyR6hnzmMLu2W9Fhzg9LJivsfdxCBVGqG5w3elqEZIdusfiQc+Q0S
+SaDZ++vs9S+fl5RnfbxvMauKa4O+TTeoMWzjLEL6m/bJ3LhZMT3xK5dWeNbQ0cyE
+zZIAgOgEFAXNh03lfQSMOuX/Zoqff33Z/yQqGRSiWXAQkClI21ZgPm3BNFKxkdSQ
+5eNug+FLHBGTkftSin+SXE+GINnQpXPF1+srvmOxgyO7nsoQsYnrvIrdvT672/rw
+m1rThTF8wp17ToFDMzHwgjFbofXyOdk56rccX7CsIuIuDG9J1ObJ1Imus1+rI76w
+TO7bzzd3cgoAXvFIN94YocZBrBz6GxBeF0PFneVGgZLfEVTwolRi0AlRMBRr4WJG
+Rzu1BmPn/zKGdUz2Q/41vcB+FaVBDnjR24qe3QBjXWlXF4SXkTaEW+SZZj4TctBp
+-----END RSA PRIVATE KEY-----"#;
+
+    const AES256_KEY: &str = r#"-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: AES-256-CBC,E081E908446C04CB68100D002C7AEED5
+
+FVSzMfwWc3/gbCFbO6XO+ev2za2t+cvBNan3kVSLy4pemwp73KbpLjPtIMBuxIv3
+2cXcyfwCsFTSmqpDqnLnoMlClSwVlUhC7y8cTFVSZPKegZ8nkU2mwWmLzeHT1Ilk
+Bsu2Czcw7v8rwcUDBsPJIYHpYxggm2wq0szIkcEzYZLfuCXPZQ87SHvU6K1NCnwI
+7VPUNOGgM+wWm7+Brzs4gu3OWlMSE02726hkx2AnSh/9ktR6XEcMYP9I3sdyEd5G
+dg8cNJO3Z1s3hxl6pIYn9XcwyoOQQXu6hwIn2uEH2HXAga5/C0rovYDRaCnHHqV6
+lxA/sm2saxFMfyrILY2LbgZIVNFcEl6r8qC6nGIX0gjSWuDBscjknKzDGzhZURgj
+qzLtPAB87R6LSdtT6/Tcgb9p3JVv77DN9X/1At6SiyOCQqlzeaGDh/FOBpqLv0V+
+BNNe7TWqZNY8GQ7Ga2Ts6hbDuNJbe5RlvqpJoGtorYbrGBx6qua7k/iMEUEPagpX
+7Qh5TJKqy/bg0DJ8mYzmQKNwHHtjejRTxc1xTfTvaoMeQFgshVhTmjsGEz4i2rBR
+CyQ0djuZewnDUUcT/77+ui3X77KsGt0C+ue+p3o9WGYjB1+VVoWaFYInWXCzDl6h
+8GUyG/Q4I/1AbcU2/1Ui4/QT58YQjqKEC062xCsaVz7rSO2fuP28URY27aQdsxxF
+X36ZdLpKpCFZsVUFWS0lktNLeRYKtGAymEhW+IOukUM3jkqqPJKeoJuYppbDiki2
+h/Vr/cCQLDyS8/UcO9fQP5yCQDAQCdPO+SpPz3DlqkQUNh2tLC3HC3ONsxxxzgnA
+oVKodq1nxmt1TbCGS9C35HKiGV9c3Gi9t+r/jdWaFpBc/x8knr/IPnBJ57d+aw+c
+qIDzca/2nFtzN8NCO4x2VpkKwOECRzBs0oUzZY9fuOrgDlXZV2PCm1PMAkhajbrH
+ckPk+2sUBtUapciLnYJCHmELjqOxzvBrEsjwO9sZHoevQzFPmCZSG7O4D9g03XYD
+JpJ854K1XQZ441QRLHPdKP0Y96vUyaLKF/d+Zk/k+fJxDsRJ2m29jj2s+0JcdsQj
+Ch7Yt7FwmsS6J6NZtXWYfpMAljbxTpWATlf7lUjByd6sT/PwcaHUcXZthhZMRItK
+XB3cM53BBdGwZUBaY1JmWyD/XHu3SJ8GQpwzZJPcncKM5bcNZfKRurP1Lsj+AjZF
+QWaKsfj9WoabIaYGV0exs92cDlY578n4vNg5+du75cQ7TF6ioWYWXjMlhk+wK2bx
+WJqQVh66GplyzXVKUp0SE4/yj8wrZcE2eBnD0IUALx3bvh6bz4wlYwIN/hXJi60F
+rh68D0o/Bk5NiVH13/PrIm72qDj3N8NOKP3sRqvgl1mkR4YMKv4bEIAtpEAbXF+9
+2uhKQqwMyZvZjF+OGJglS5mqlkkCb6P8HtyqkOWzQ1we7cEcNYfh9d0xH3bvc7RZ
+WMOF9JOR5roEoPXVq3mbom60uLzb0kt5DMtHYSgqyja7CHJuu5NPLIU2/EdMMNAn
+FiGWs93n2dlAxey2Krbjq+P03WrQ7LV/19kzhFtYrUh72IR3BJHNblR0FOvpD4cL
+-----END RSA PRIVATE KEY-----"#;
+
+    const DES3_KEY: &str = r#"-----BEGIN RSA PRIVATE KEY-----
+Proc-Type: 4,ENCRYPTED
+DEK-Info: DES-EDE3-CBC,45DAB17BAA1817A2
+
+pKgZjXRFfxwESoL6ZZjATqYPuTyaKzKXO/9B52L6vAeSaigDS6/4zQY0pdrl3l9o
+o9q0JR89bFMLBJy2uX78MqvclHxtMA5z2lZVqEKL9fnlghn8NGYVLEfuK8kFIJY9
+A4j0C1RYlE+Gx3ROayTJ/CQbm6Q4YDluaaym6q+BfVqREFjVVbrle3yFlTK0YIIt
+Bvy3suEMAYV1rLo7ECXMBoag/nn5fyQ3tZ+XiumnETREMfV4Je/59oyqhUGCH4wF
+f3Y59f06qZxTDAEpCxDPR7GnRmizh76SuVXeaQj5yPGWrEujWp3HNjjWrIr724Cv
+Y0cbM9nZGtNmIXkWW20zA1lsBMMOEkKhG8TGuAzy1ijoOTyYcD1ze+xZ4Q8OlaVl
+NvDaoOLkTDUPJLW5Zr1uO5bqDJe2v85IA3StWnuaGjT0BGivg1vhkRoMSma+iclG
+oveyNz6Pk3glTq4WI8x44VIfdCEP2y4noePu29W4gBtFM8VL/H1f39COatagQ3G9
+KJlNzsSCArVWpUSUFVkIXSDYASvXEKjqhsM0rTXmGB3UXWQJbkK7owLNdRT8ajNY
+u9DZoCKIq5mTLY4a6OT9+ftgLdIoy2tRUvEO1rGJD9Z5E5iqyz/gdGHjQ8Rde9sW
+iWiTKREnjDVRElGWy1uJtnDaf84UD6BusCnlhjWDIEyQXn5I32Uul0165DwAT3QD
+Y654Qv196ktfpxCxAJU2KKEqb4CPKzoV6OF2365xMZeg5bbDilyObA+etAf/8Ic0
+uaUxsngfEdW0kn+jNHf/bjoUkY2fWT6U94r2Xfx95SbtX6RdSSVtOsCV3aJDd1iZ
+zvRguQoHWONVPtREHu8WrhEbI49KdbjtntTD3D+H0bi1Wckj0wwUrbQNbO6TMuag
+zR08LrQBarSJltXZDgD+sc1xIL5/Ew+5KEGCOYcr+q2JKNKm893/AO4jN8lP2Tdy
+z4azF3v9yI8KfPwGTlkHWMa2WL68ti9TW0qX1HhpfGP2PN3PzfiF5lyjxfZL2+nx
+DRsCLA/TI1iVPVk/UmF1AwLpqcL4Y8s+rITJajXVM7gQcHTqY+XlchPdyTYkwAx/
+vFdKixgtBUxKzt5uaWRRwQT1NJGYwlmNkNriKd50KeGWnYMLLrVf2yd2D/ewoHwy
+2kSOCdpOowbzqmv/KNzS7s5SuyDUAZx7YOg/N/Re4PIlEvg1zUmV2KRE0yxw0aLM
+rjL2GP7Zvu5OZCQZcqlKaotGIHEdtXUiSrcnmn6xO6ZNSM4OXAhaZ2Jcp7kuRSAI
+2eeObxiYBeQolxqoFk7ej4Avue15FxHotgzCLAxbV1ATMiCZ3eW5YZ0ctLQI8vvh
+FzmNDz7S2qneVYRhOCXhUo8nppwFmUJRQxF5qNMwce/7eyFrmNDr27QLctxB5iTT
+O+cRABbIA1onZP1ak8NjPIHRURS9XixyQUt+P3PZR0kcDvvnwXCyYWqxgy8lkEok
+OUxOexahL4ECz7yUK0JYsb/w2bQJT41uxz1+AjfHJ0iVl3jw9c3IA7pauliLoyc3
+Pr40JKLmIyIhxsURDdYA/qfc+NnSFb9TBIVt5fPC/huI+RvhuRhuvGdNdwRyH73J
+-----END RSA PRIVATE KEY-----"#;
+
+    #[test]
+    fn can_decrypt_pkcs1_keys_with_supported_ciphers() {
+        let expected = pem::parse(PLAIN_PKCS1).unwrap().into_contents();
+        for encrypted in [AES128_KEY, AES192_KEY, AES256_KEY, DES3_KEY] {
+            let inner = PrivateKey::decrypt_from_pem(encrypted, "test123")
+                .unwrap()
+                .into_inner();
+            assert!(std::matches!(&inner, PrivateKeyDer::Pkcs1(_)));
+            assert_eq!(inner.secret_der(), expected.as_slice());
+        }
+    }
+
+    #[test]
+    fn pkcs1_decryption_rejects_wrong_password() {
+        assert!(PrivateKey::decrypt_from_pem(AES256_KEY, "wrong-password").is_err());
+        assert!(PrivateKey::decrypt_from_pem(DES3_KEY, "wrong-password").is_err());
+    }
+
+    #[test]
+    fn pkcs1_decryption_rejects_unsupported_cipher() {
+        let rc2 = AES256_KEY.replace("AES-256-CBC", "RC2-40-CBC");
+        assert!(PrivateKey::decrypt_from_pem(rc2, "test123").is_err());
+    }
+
+    #[test]
+    fn pkcs1_decryption_rejects_multiple_private_keys() {
+        let combined = format!("{AES128_KEY}\n{AES256_KEY}\n");
+        assert!(PrivateKey::decrypt_from_pem(combined, "test123").is_err());
     }
 
     #[test]

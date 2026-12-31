@@ -1,4 +1,5 @@
 # 0.4.3
+* :sparkles: Traditional encrypted PKCS #1 private keys (`RSA PRIVATE KEY` with `DEK-Info` and `Proc-Type` headers) can be decrypted with a password alongside PKCS #8. AES-128-CBC, AES-192-CBC, AES-256-CBC and DES-EDE3-CBC are supported.
 * :bell: Configurations use the crypto provider that the crate's feature selects (`crypto-ring` or `crypto-aws-lc`) for everything. Before, the cipher suites and key exchange groups came from the process-default provider if the application had installed one.
 * :bug: The common name fallback (`SanOrCommonName`) reads only the subject's common name and whether the certificate has a subject alternative name extension. It no longer fails for a certificate whose subject repeats an attribute such as `OU`, or over other fields that the fallback doesn't use. A common name in a TeletexString now matches, and a certificate with no common name, or more than one, fails as not valid for the name where it was a general error.
 * :bug: A configuration whose `ProtocolVersions` allows no version is an error. It panicked before.
